@@ -8,28 +8,9 @@ from organizations.models import Organization
 from components.models import Component
 
 from decimal import Decimal
-from .models import RFQ, RFQRecipient, RFQAttachment, Quote
-
-class RFQAttachmentSerializer(serializers.ModelSerializer):
-    file_asset_id = serializers.UUIDField(read_only=True)
-    filename = serializers.SerializerMethodField()
-    size_bytes = serializers.SerializerMethodField()
-
-    class Meta:
-        model = RFQAttachment
-        fields = ["id", "file_asset_id", "filename", "size_bytes", "title", "created_at"]
-        read_only_fields = ["id", "created_at"]
-
-    def get_filename(self, obj):
-        return obj.file_asset.original_filename if obj.file_asset_id else None
-
-    def get_size_bytes(self, obj):
-        return obj.file_asset.size_bytes if obj.file_asset_id else None
+from .models import RFQ, RFQRecipient, Quote
 
 
-class RFQAttachmentCreateSerializer(serializers.Serializer):
-    file_asset_id = serializers.UUIDField()
-    title = serializers.CharField(max_length=200, required=False, allow_blank=True, default="")
 
 
 class RFQRecipientSerializer(serializers.ModelSerializer):
@@ -50,27 +31,37 @@ class RFQVendorInputSerializer(serializers.Serializer):
 class RFQSerializer(serializers.ModelSerializer):
     buyer_organization_name = serializers.CharField(source="buyer_organization.name", read_only=True)
     recipients = serializers.SerializerMethodField()
-    attachments = RFQAttachmentSerializer(many=True, read_only=True)
     vendors = RFQVendorInputSerializer(many=True, write_only=True, required=False)
+    attachments = serializers.SerializerMethodField()
+
+    def get_attachments(self, obj):
+        # file_assets is prefetched, so filter in Python and avoid one query per RFQ
+        return [
+            {
+                "id": str(f.id), "title": f.original_filename, "content_type": f.content_type,
+                "size_bytes": f.size_bytes, "created_at": f.created_at,
+            }
+            for f in obj.file_assets.all()
+            if f.deleted_at is None and f.category == "rfq_attachment"
+        ]
 
     class Meta:
         model = RFQ
         fields = [
-            "id", "rfq_number", "title", "description", "quantity", "unit_of_measurement",
-            "required_by_date", "status",
-            "buyer_organization", "buyer_organization_name",
-            "recipients", "attachments", "vendors",
-            "created_at", "updated_at",
-        ]
+    "id", "rfq_number", "title", "description", "quantity", "unit_of_measurement",
+    "required_by_date", "quote_deadline", "sealed_bids", "status",
+    "buyer_organization", "buyer_organization_name",
+    "recipients", "attachments", "vendors",
+    "created_at", "updated_at",
+]
         read_only_fields = ["id", "rfq_number", "buyer_organization", "created_at", "updated_at"]
         extra_kwargs = {"quantity": {"min_value": 1}}
 
     def get_recipients(self, obj):
         request = self.context["request"]
-        recipients = obj.recipients.select_related("vendor_organization", "component")
-        # Vendors only see their own entry, never the other invited vendors.
+        recipients = list(obj.recipients.all())   # prefetched in the list view
         if not request.user.is_superuser and request.user.organization_id != obj.buyer_organization_id:
-            recipients = recipients.filter(vendor_organization_id=request.user.organization_id)
+            recipients = [r for r in recipients if r.vendor_organization_id == request.user.organization_id]
         return RFQRecipientSerializer(recipients, many=True).data
 
     def validate_status(self, value):
@@ -140,13 +131,17 @@ class RFQSerializer(serializers.ModelSerializer):
 
     def update(self, instance, validated_data):
         vendors = validated_data.pop("vendors", None)
+        new_status = validated_data.get("status", instance.status)
+        if new_status == RFQ.Status.OPEN:
+            has_recipients = bool(vendors) if vendors is not None else instance.recipients.exists()
+            if not has_recipients:
+                raise serializers.ValidationError({"vendors": "Select at least one vendor before opening this RFQ."})
+
         with transaction.atomic():
             instance = super().update(instance, validated_data)
             if vendors is not None:
                 instance.recipients.all().delete()
                 self._save_recipients(instance, vendors)
-            if instance.status == RFQ.Status.OPEN and not instance.recipients.exists():
-                raise serializers.ValidationError({"vendors": "Select at least one vendor before opening this RFQ."})
         return instance
     
     def validate_quote_deadline(self, value):
