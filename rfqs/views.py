@@ -7,12 +7,11 @@ from django.db import transaction
 from core.responses import success_response
 from core.pagination import StandardPagination
 from core.permissions import has_role, BUYER_ROLES, VENDOR_ROLES
-from .models import RFQ, RFQRecipient, RFQAttachment, Quote
+from .models import RFQ, RFQRecipient, Quote
 from .serializers import (
-    RFQSerializer, RFQAttachmentSerializer, RFQAttachmentCreateSerializer, QuoteSerializer,
+    RFQSerializer, QuoteSerializer,
 )
-from uploads.models import FileAsset
-from uploads.services import delete_file_asset
+
 import uuid
 from datetime import date
 from orders.services import create_order_from_award
@@ -22,7 +21,7 @@ from components.services import revoke_for_rfq_awarded, revoke_for_rfq_cancelled
 ALLOWED_TRANSITIONS = {
     "draft": {"open", "cancelled"},
     "open": {"closed", "cancelled"},
-    "closed": {"awarded"},
+    "closed": set(),
     "awarded": set(),
     "cancelled": set(),
 }
@@ -45,9 +44,7 @@ class RFQListCreateView(APIView):
         rfqs = (
             rfqs_visible_to(request.user)
             .select_related("buyer_organization")
-            .prefetch_related(
-                "recipients__vendor_organization", "recipients__component", "attachments__file_asset",
-            )
+            .prefetch_related("recipients__vendor_organization", "recipients__component", "file_assets")
         )
         org = request.user.organization
         params = request.query_params
@@ -153,68 +150,6 @@ class RFQDetailView(APIView):
         recipient.save()
         events.rfq_declined(rfq, recipient, request.user)
         return success_response(message="RFQ declined")
-
-
-class RFQAttachmentCreateView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    def post(self, request, rfq_id):
-        rfq = get_object_or_404(RFQ, id=rfq_id, buyer_organization=request.user.organization)
-        if not has_role(request.user, *BUYER_ROLES):
-            return success_response(message="Not allowed", data=None, status_code=403)
-        if rfq.status not in (RFQ.Status.DRAFT, RFQ.Status.OPEN):
-            return success_response(message="Attachments can only be added to draft or open RFQs", data=None, status_code=400)
-
-        serializer = RFQAttachmentCreateSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        data = serializer.validated_data
-        asset = FileAsset.objects.active().exclude(
-            scan_status=FileAsset.ScanStatus.REJECTED
-        ).filter(
-            id=data["file_asset_id"],
-            organization=request.user.organization,
-            rfq=rfq,
-            category__in=(
-                FileAsset.Category.RFQ_ATTACHMENT,
-                FileAsset.Category.DRAWING,
-                FileAsset.Category.SPECIFICATION,
-                FileAsset.Category.OTHER,
-            ),
-        ).first()
-        if asset is None:
-            return success_response(message="File not found for this RFQ", data=None, status_code=400)
-        if RFQAttachment.objects.filter(file_asset=asset).exists():
-            return success_response(message="This file is already attached", data=None, status_code=400)
-
-        attachment = RFQAttachment.objects.create(
-            rfq=rfq, uploaded_by=request.user, file_asset=asset, title=data["title"],
-        )
-        return success_response(
-            message="Attachment uploaded",
-            data=RFQAttachmentSerializer(attachment).data,
-            status_code=201,
-        )
-
-
-class RFQAttachmentDeleteView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    def delete(self, request, rfq_id, attachment_id):
-        attachment = get_object_or_404(
-            RFQAttachment, id=attachment_id, rfq_id=rfq_id,
-            rfq__buyer_organization=request.user.organization,
-        )
-        if not has_role(request.user, *BUYER_ROLES):
-            return success_response(message="Not allowed", data=None, status_code=403)
-        if attachment.rfq.status != RFQ.Status.DRAFT:
-            return success_response(message="Attachments can only be removed while the RFQ is a draft", data=None, status_code=400)
-
-        if attachment.file_asset_id:
-            delete_file_asset(attachment.file_asset)
-        else:
-            attachment.delete()
-        return success_response(message="Attachment deleted", data=None)
-
 
 class RFQAwardView(APIView):
     permission_classes = [IsAuthenticated]

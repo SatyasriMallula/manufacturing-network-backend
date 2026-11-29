@@ -18,14 +18,12 @@ from django.db import transaction
 def delete_file_asset(asset):
     """Soft-delete a file, remove the records wrapping it, and delete the S3 object after commit."""
     from components.models import ComponentDocument, ComponentImage
-    from rfqs.models import RFQAttachment
 
     with transaction.atomic():
         asset.deleted_at = timezone.now()
         asset.save(update_fields=["deleted_at", "updated_at"])
         ComponentImage.objects.filter(file_asset=asset).delete()
         ComponentDocument.objects.filter(file_asset=asset).delete()   # also removes its access grants
-        RFQAttachment.objects.filter(file_asset=asset).delete()
         transaction.on_commit(lambda: purge_from_s3(asset.pk))
 
 def purge_from_s3(asset_id):

@@ -121,16 +121,3 @@ class Quote(models.Model):
     def __str__(self):
         return f"{self.recipient.rfq.rfq_number} - {self.recipient.vendor_organization.name}"
 
-class RFQAttachment(models.Model):
-    """The buyer's own designs/drawings for this request."""
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    rfq = models.ForeignKey(RFQ, on_delete=models.CASCADE, related_name="attachments")
-    uploaded_by = models.ForeignKey("users.User", on_delete=models.SET_NULL, null=True)
-    file_asset = models.OneToOneField(
-        "uploads.FileAsset", on_delete=models.SET_NULL, null=True, blank=True, related_name="rfq_attachment"
-    )
-    title = models.CharField(max_length=200, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    def __str__(self):
-        return f"{self.title or 'Attachment'} - {self.rfq.rfq_number}"
